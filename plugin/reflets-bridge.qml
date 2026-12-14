@@ -6,10 +6,10 @@ import QtQuick.Window 2.15
 MuseScore {
     title: "Reflets Bridge"
     description: "Connects MuseScore to Reflets. Run once per session; it keeps running until MuseScore quits."
-    version: "0.25.1"
+    version: "0.26.0"
     requiresScore: false
 
-    readonly property int proto: 24
+    readonly property int proto: 25
     readonly property int firstPort: 8731
     readonly property int lastPort: 8740
     property int port: 0
@@ -24,6 +24,7 @@ MuseScore {
     property bool badgeInMain: false
 
     FileIO { id: tokenFile }
+    FileIO { id: secretFile }
 
     Connections {
         target: Qt.application
@@ -165,6 +166,33 @@ MuseScore {
         return /^\/[A-Za-z]:/.test(p) ? p.substring(1) : p
     }
 
+    function sessionToken() {
+        secretFile.source = localPath(Qt.resolvedUrl("reflets-secret.txt"))
+        var secret = secretFile.exists() ? String(secretFile.read()).trim() : ""
+        return /^[0-9a-f]{64}$/.test(secret) ? Qt.md5(secret + newToken() + Date.now()) : ""
+    }
+
+    function exportAllowed(path) {
+        var p = String(path).replace(/\\/g, "/")
+        var folder = localPath(Qt.resolvedUrl(".")).replace(/\\/g, "/").replace(/\/?$/, "/")
+        if (/^[A-Za-z]:\//.test(folder)) {
+            p = p.toLowerCase()
+            folder = folder.toLowerCase()
+        }
+        return folder.length > 1 && p.indexOf(folder) === 0 && p.split("/").indexOf("..") < 0
+            && /\.musicxml$/i.test(p)
+    }
+
+    function identify() {
+        var id = curScore.metaTag("refletsId")
+        if (!/^[0-9a-f]{24}$/.test(id) || curScore.metaTag("refletsName") !== curScore.scoreName) {
+            id = newToken().substring(0, 24)
+            curScore.setMetaTag("refletsId", id)
+            curScore.setMetaTag("refletsName", curScore.scoreName)
+        }
+        return "id=" + id + " name=" + word(curScore.metaTag("refletsName")) + " file=" + word(curScore.scoreName)
+    }
+
     function measureList() {
         var list = []
         for (var m = curScore.firstMeasure; m; m = m.nextMeasure)
@@ -269,6 +297,9 @@ MuseScore {
 
     function info() {
         var lines = ["T " + escapeText(curScore.title || curScore.scoreName), "X composer " + escapeText(curScore.composer)]
+        var refletsId = curScore.metaTag("refletsId")
+        if (/^[0-9a-f]{24}$/.test(refletsId))
+            lines.push("I " + refletsId + " " + word(curScore.metaTag("refletsName")) + " " + word(curScore.scoreName))
         for (var p = 0; p < curScore.parts.length; p++) {
             var part = curScore.parts[p]
             lines.push("P " + p + " " + part.startTrack + " " + part.endTrack + " " + part.instrumentId
@@ -1331,8 +1362,14 @@ MuseScore {
             status(colored === id + " ok" ? "kept " + head.slice(7).join(" ") : "could not " + colorLabel)
             return colored
         }
-        if (verb === "export")
-            return id + (writeScore(curScore, head.slice(2).join(" "), "musicxml") ? " ok" : " err export-failed writeScore returned false")
+        if (verb === "identify")
+            return id + " ok " + identify()
+        if (verb === "export") {
+            var path = head.slice(2).join(" ")
+            if (!exportAllowed(path))
+                return id + " err export-refused the path must be a .musicxml file inside the plugin's folder"
+            return id + (writeScore(curScore, path, "musicxml") ? " ok" : " err export-failed writeScore returned false")
+        }
         if (verb === "undo" || verb === "redo") {
             var bars = curScore.nmeasures
             cmd("action://notation/" + verb)
@@ -1368,7 +1405,11 @@ MuseScore {
             api.log.info("reflets-bridge: this MuseScore build has no WebSocket API")
             return
         }
-        token = newToken()
+        token = sessionToken()
+        if (!token) {
+            status("missing or invalid secret. Run reflets install-plugin again")
+            return
+        }
         nonce = newToken()
         if (Qt.application.state === Qt.ApplicationActive)
             lastActive = Date.now()

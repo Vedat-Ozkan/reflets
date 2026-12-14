@@ -32,8 +32,9 @@ async def refused(call) -> str:
 
 
 async def main() -> None:
+    await server.identified()
     info = await server.load_info()
-    folder = server.checkpoint_folder(info.title)
+    folder = server.checkpoint_folder(info)
     saved = set(folder.glob("*"))
     labels = info.labels
     at = next((position for position, label in enumerate(labels) if not label.isdigit()), 1)

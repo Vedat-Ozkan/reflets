@@ -4,15 +4,44 @@ on: [push, pull_request]
 
 jobs:
   offline:
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: astral-sh/setup-uv@v10.3.3
         with:
           python-version: "3.12"
-      - run: sudo apt-get update && sudo apt-get install -y libportaudio2
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libportaudio2
+      - run: node tests/bridge_helpers.test.cjs
       - run: uv sync --locked
       - name: Tests without the hum extra
         run: uv run --locked pytest
       - name: Tests with the hum extra
+        if: runner.os == 'Linux'
         run: uv run --locked --extra hum pytest
+
+  windows-install:
+    runs-on: windows-latest
+    if: github.event_name == 'push'
+    permissions:
+      contents: read
+    steps:
+      - uses: astral-sh/setup-uv@v10.3.3
+        with:
+          enable-cache: false
+      - name: Install from the public repository in a fresh profile
+        shell: pwsh
+        env:
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          $revision = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { $env:GITHUB_SHA }
+          $env:REFLETS_TOKEN_FILE = Join-Path $env:RUNNER_TEMP 'Reflets test/reflets-token.txt'
+          uvx --python 3.12 --from "git+https://github.com/$env:GITHUB_REPOSITORY@$revision" reflets install-plugin
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $folder = Split-Path $env:REFLETS_TOKEN_FILE
+          if (!(Test-Path "$folder/reflets-bridge.qml")) { throw 'Missing plugin' }
+          if ((Get-Content -Raw "$folder/reflets-secret.txt") -cnotmatch '^[a-f0-9]{64}$') { throw 'Invalid secret' }

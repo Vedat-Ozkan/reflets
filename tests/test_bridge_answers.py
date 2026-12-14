@@ -3,6 +3,7 @@ import json
 import pathlib
 import shutil
 import tempfile
+import uuid
 
 import pytest
 import websockets
@@ -11,6 +12,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from reflets import bridge as bridge_module
 from reflets import server
 from reflets.bridge import PROTO, Bridge, BridgeError
+from reflets.write import word
 
 
 class Plugin:
@@ -121,12 +123,13 @@ def with_bar_3_soprano_in_bar_2(lines):
 
 
 class Score:
-    def __init__(self, lines):
+    def __init__(self, lines, score_id="", name="", file="bwv66.6", active=0):
         self.lines = list(lines)
         self.done, self.undone = [], []
         self.writes = []
         self.verbs = []
         self.replies = {}
+        self.id, self.name, self.file, self.active = score_id, name, file, active
 
     def read(self, start, end):
         return [line for line in self.lines if start <= tick(line) < end]
@@ -138,8 +141,14 @@ class Score:
             self.verbs.append(verb)
             if verb == "hello":
                 words = [f"proto={PROTO}", f"division={CHORALE['division']}"]
+            elif verb == "ping":
+                words = ["pong", f"active={self.active}"]
+            elif verb == "identify":
+                if not self.id or self.name != self.file:
+                    self.id, self.name = uuid.uuid4().hex[:24], self.file
+                words = ["id=" + self.id, "name=" + word(self.name), "file=" + word(self.file)]
             elif verb == "info":
-                body = INFO
+                body = INFO + ([f"I {self.id} {word(self.name)} {word(self.file)}"] if self.id else [])
             elif verb == "read":
                 body = self.read(int(words[0]), int(words[1]))
             elif verb == "write":
@@ -162,7 +171,7 @@ class Score:
                 if reply := self.replies[verb, self.verbs.count(verb)]:
                     await socket.send(f"{rid} {reply}")
                 continue
-            head = " ".join([rid, "ok", *words]) if verb == "hello" else f"{rid} ok"
+            head = " ".join([rid, "ok", *words]) if verb in ("hello", "ping", "identify") else f"{rid} ok"
             await socket.send("\n".join([head, *body]))
 
 
@@ -273,13 +282,13 @@ def test_a_restore_whose_second_write_landed_with_no_answer_is_open_at_the_next_
     fermata = "A 3360 0 Fermata fermataAbove "
     changed = with_bar_3_soprano_in_bar_2(CHORALE["read"])
     checkpoint = [line for line in CHORALE["read"] if line != fermata]
-    score = Score(changed)
+    score = Score(changed, "a" * 24, "bwv66.6")
     score.writes = [([line for line in changed if line != fermata], True), (checkpoint, False)]
 
     async def scene():
-        folder = server.checkpoint_folder("bwv66.6.musicxml")
+        folder = tmp_path / "checkpoints" / f"bwv66.6.musicxml {'a' * 24}"
         folder.mkdir(parents=True)
-        (folder / "001 before.json").write_text(json.dumps({"name": "before", "saved": "2026-11-13 10:00", "info": INFO, "read": checkpoint}))
+        (folder / "001 before.json").write_text(json.dumps({"name": "before", "saved": "2026-11-13 10:00", "score": "a" * 24, "info": INFO, "read": checkpoint}))
         with pytest.raises(ToolError, match="p1, its first step") as lost:
             await server.restore(1, "2")
         assert "nothing changed" not in str(lost.value)
@@ -332,7 +341,7 @@ def test_score_info_lists_the_open_ideas_of_the_open_score(tmp_path, monkeypatch
     async def scene():
         await server.propose(SOPRANO_IDEA, "soprano", replace=True)
         data = server.stored()
-        data["open"]["p9"] = {**data["open"]["p1"], "title": "Another score"}
+        data["open"]["p9"] = {**data["open"]["p1"], "title": "Another score", "score": "b" * 24}
         server.proposals_file().write_text(json.dumps(data))
         return await server.score_info()
 
@@ -373,7 +382,7 @@ def test_score_info_leaves_out_an_idea_undone_in_musescore_or_stale_and_answers_
     undone, stale, unreadable = served(tmp_path, monkeypatch, score, scene)
     assert "Open ideas" not in undone
     assert 'p1 "soprano"' in stale and "p7" not in stale
-    assert "connected" in unreadable and "Open ideas" not in unreadable
+    assert "connected" in unreadable and "Open ideas" not in unreadable and "left unchanged" in unreadable
 
 
 BAR_7_FERMATA = "A 12960 0 Fermata fermataAbove "

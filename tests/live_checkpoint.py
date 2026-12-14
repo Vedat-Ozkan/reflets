@@ -21,10 +21,13 @@ def saved(result: str) -> tuple[int, Path]:
 
 
 async def main() -> None:
+    await server.identified()
     info = await server.load_info()
-    folder = server.checkpoint_folder(info.title)
+    folder = server.checkpoint_folder(info)
     before = set(folder.glob("*")) if folder.exists() else set()
-    first, score = saved(await server.checkpoint("before the idea"))
+    result = await server.checkpoint("before the idea")
+    first, score = saved(result)
+    check("checkpoint tells the user to save the score", "File > Save" in result, result)
     stored = json.loads(score.with_suffix(".json").read_text())
     check("a named checkpoint is a MusicXML file", score.read_text().count("<measure") >= len(info.measures), str(score))
     check("it keeps the bridge's lines for the whole score", server.parse_info(stored["info"]).title == info.title and stored["read"], str(stored)[:300])

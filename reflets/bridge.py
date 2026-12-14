@@ -11,7 +11,7 @@ from pathlib import Path
 
 import websockets
 
-PROTO = 24
+PROTO = 25
 CLIENT = f"reflets-server/{version('reflets')}"
 TIMEOUT = 10
 OTHER_TIMEOUT = 1
@@ -20,6 +20,13 @@ NOT_RUNNING = (
     "Reflets cannot reach MuseScore. Open MuseScore Studio 4.7, open your score, and run "
     "Plugins > Reflets Bridge once (it keeps running until MuseScore quits). If Reflets Bridge is not in the Plugins "
     "menu, enable it first under Home > Plugins."
+)
+
+
+NO_DOCUMENTS = (
+    "Reflets could not find the Windows Documents folder, so it cannot find MuseScore's plugin folder. Set "
+    "REFLETS_TOKEN_FILE in the Reflets server's env to reflets-token.txt in MuseScore's plugin folder "
+    "(Documents\\MuseScore4\\Plugins\\reflets-bridge\\reflets-token.txt; from WSL, its /mnt/c/... path)."
 )
 
 
@@ -34,6 +41,10 @@ class BridgeError(Exception):
 
 
 class NoAnswer(BridgeError):
+    pass
+
+
+class NoDocuments(BridgeError):
     pass
 
 
@@ -54,12 +65,17 @@ def documents() -> Path:
     wsl = "microsoft" in platform.uname().release.lower()
     if os.name != "nt" and not wsl:
         return Path.home() / "Documents"
-    folder = subprocess.run(
-        ["powershell.exe", "-NoProfile", "-Command", "[Environment]::GetFolderPath('MyDocuments')"], capture_output=True, text=True
-    ).stdout.strip()
-    if not wsl:
-        return Path(folder)
-    return Path(subprocess.run(["wslpath", "-u", folder], capture_output=True, text=True).stdout.strip())
+    try:
+        folder = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-Command", "[Environment]::GetFolderPath('MyDocuments')"], capture_output=True, text=True, check=True
+        ).stdout.strip()
+        if folder and wsl:
+            folder = subprocess.run(["wslpath", "-u", folder], capture_output=True, text=True, check=True).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        folder = ""
+    if not folder:
+        raise NoDocuments(NO_DOCUMENTS)
+    return Path(folder)
 
 
 def written(path: Path) -> float:

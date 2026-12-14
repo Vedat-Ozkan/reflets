@@ -29,14 +29,17 @@ async def main() -> None:
     current = re.search(r'\n"(.*)": ', report)[1]
     check("score_info names the other open scores", all(f'"{title}"' in report.split("Also open", 1)[-1] for title in titles if title != current), report)
     other, info = next((window, info) for window, info in reversed(windows) if info.title != current)
-    folder = server.checkpoint_folder(info.title)
-    saved = set(folder.glob("*"))
-    bar, length = info.measures[1].number, int(info.lengths[1] * 4)
-    idea = f"N1x div=4\nm{bar} len={length}\n1.2: {length} C5"
 
     async def in_other(coro_factory):
         chosen.set(other)
         return await coro_factory()
+
+    await call(in_other(server.identified))
+    info = await call(in_other(server.load_info))
+    folder = server.checkpoint_folder(info)
+    saved = set(folder.glob("*"))
+    bar, length = info.measures[1].number, int(info.lengths[1] * 4)
+    idea = f"N1x div=4\nm{bar} len={length}\n1.2: {length} C5"
 
     start = await call(in_other(lambda: server.read_score(str(bar))))
     written = re.search(r"proposal id: (p\d+)", await call(in_other(lambda: server.propose(idea, "other window"))))[1]
