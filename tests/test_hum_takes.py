@@ -102,6 +102,7 @@ class Uploads(http.server.BaseHTTPRequestHandler):
 
 @pytest.fixture
 def uploads(monkeypatch, tmp_path):
+    monkeypatch.setenv("REFLETS_HUM_TEST", "1")
     Uploads.stored, Uploads.bodies, Uploads.refuse = [], {}, set()
     monkeypatch.setenv("REFLETS_TOKEN_FILE", str(tmp_path / "token.txt"))
     site = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Uploads)
@@ -117,7 +118,14 @@ def uploads(monkeypatch, tmp_path):
 
 
 def send():
-    return asyncio.run(server.hum_test(send=True, code="tester"))
+    return asyncio.run(server.hum_test(send=True, code="tester", agree=True))
+
+
+def test_no_upload_without_consent(uploads):
+    with pytest.raises(ToolError, match="Nothing was sent"):
+        asyncio.run(server.hum_test(send=True, code="tester"))
+    assert not Uploads.stored
+    assert len(list(uploads.glob("*.*"))) == 4
 
 
 def test_a_details_file_that_failed_is_sent_on_the_next_try(uploads):

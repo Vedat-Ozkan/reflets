@@ -1,12 +1,22 @@
 # Changelog
 
-## Unreleased
+## v0.6.0b1 (2026-12-14)
+
+The first beta. Plugin 0.26.0, protocol 25: run `install-plugin` again and restart MuseScore.
 
 - Ideas show in violet, coloured whole, and `keep` turns them black on the kept bars.
-- `discard` writes an idea's bars back when later changes came after it, instead of refusing.
+- `discard` refuses, with nothing undone, when the idea's bars changed since or another change came after it in MuseScore's undo history, and says what to do instead.
 - `score_info` lists the open ideas, and leaves out any undone in MuseScore.
 - A write that the plugin answered with an error after it may have landed stays recorded and is checked on the next call.
 - Plainer setup and messages: Claude Desktop config for Windows, and the status pill says why the bridge cannot start.
+- Each score now has its own Reflets identity, stored in the score, in place of matching by title. It is added only when Reflets records a proposal or a checkpoint. Save the score afterwards. MuseScore does not count the identity as a change, so `checkpoint` reminds you to save.
+- The identity remembers the score's file name. A copy saved under another file name, opened alone or beside the original, sees none of the original's ideas or checkpoints, and gets its own identity before Reflets first writes to it. Two open windows with the same identity and file name (a copy in another folder) are refused until one is closed.
+- Checkpoints are kept by score identity, so a retitled score keeps them. Each records its score's identity, and one of another score is not restored.
+- A damaged `proposals-v1.json`, or one with a record of the wrong shape, is reported and left untouched. A damaged checkpoint is listed as unreadable, and `restore` refuses it; checkpoint files not named `NNN name.json` are ignored.
+- When the Documents folder cannot be found, Reflets says so and asks for `REFLETS_TOKEN_FILE`.
+- The plugin exports scores only into its own folder.
+- `install-plugin` writes a secret, `reflets-secret.txt`, that the plugin uses to make each session's token. Without it the plugin does not start, so copying the plugin file by hand is no longer enough; `score_info`'s checklist names a missing secret.
+- The humming test is opt-in (`REFLETS_HUM_TEST=1`), and sends nothing unless you agree.
 
 ## v0.5.3 (2026-11-13)
 

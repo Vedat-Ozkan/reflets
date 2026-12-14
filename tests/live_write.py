@@ -87,7 +87,8 @@ def proposal(result: str) -> str:
 
 async def main() -> None:
     global start
-    folder = server.checkpoint_folder((await server.load_info()).title)
+    await server.identified()
+    folder = server.checkpoint_folder(await server.load_info())
     saved = set(folder.glob("*"))
     start = await server.read_score("all")
     await unchanged("start")

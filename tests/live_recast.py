@@ -42,7 +42,8 @@ async def refused(coro) -> str:
 
 
 async def main() -> None:
-    folder = server.checkpoint_folder((await server.load_info()).title)
+    await server.identified()
+    folder = server.checkpoint_folder(await server.load_info())
     saved = set(folder.glob("*"))
     start = await server.read_score("all")
     error = await refused(server.propose(IDEA, "no flag", replace=True))

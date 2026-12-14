@@ -5,11 +5,13 @@ import itertools
 import json
 import os
 import re
+import secrets
 import shutil
 import sys
 import tempfile
 import uuid
 from dataclasses import asdict, dataclass
+from dataclasses import fields as dataclass_fields
 from datetime import datetime
 from fractions import Fraction
 from importlib.metadata import version
@@ -27,8 +29,8 @@ from mcp.types import ToolAnnotations
 
 from reflets import n1x
 from reflets.restore import bare_idea, body, marks, target_idea, writable
-from reflets.bridge import NOT_RUNNING, PROTO, Bridge, BridgeError, Bridges, NoAnswer, Refused, chosen, token_file
-from reflets.score import END, ScoreInfo, appended, bar_labels, bar_start, bars_past_end, build_index, key_at, key_fifths, key_name, parse_info, retimed
+from reflets.bridge import NOT_RUNNING, PROTO, Bridge, BridgeError, Bridges, NoAnswer, NoDocuments, Refused, chosen, token_file
+from reflets.score import END, SCORE_ID, ScoreInfo, appended, bar_labels, bar_start, bars_past_end, build_index, key_at, key_fifths, key_name, parse_info, retimed, unword
 from reflets.write import (
     IdeaError,
     add_lines,
@@ -121,6 +123,7 @@ class Proposal:
     pre_end: int
     title: str
     steps: int = 1
+    score: str = ""
 
 
 render_numbers = itertools.count(1)
@@ -166,6 +169,8 @@ async def load_info() -> ScoreInfo:
 async def score_info() -> str:
     try:
         _, lines = await bridge.request("info")
+    except NoDocuments as error:
+        return str(error)
     except BridgeError as error:
         return f"{error}\n\n{await diagnose()}" if bridge.socket is None else str(error)
     info = parse_info(lines)
@@ -181,12 +186,17 @@ async def score_info() -> str:
         f"\nAlso open in other MuseScore windows: {', '.join(others)}. Tools act on the window the user used last; to work "
         "on another score, the user clicks into its window." if others else ""
     )
+    try:
+        ideas = await listed_proposals(info)
+    except ToolError as error:
+        ideas = f"\n{error}"
+    listed = f"{listed_checkpoints(info)}{ideas}{elsewhere}"
     return (
         f"MuseScore {mscore_version(hello)}, "
         f"Reflets bridge {hello.get('plugin', '?').split('/')[-1]}, connected.\n"
         f'"{info.title}": {len(info.parts)} part(s): {parts}. Bars {first}-{last} '
         f"({'with' if first == 0 else 'no'} pickup), meter {info.measures[0].meter}, key {info.key}{changes}.\n"
-        f"{listed_checkpoints(info)}{await listed_proposals(info)}{elsewhere}"
+        f"{listed}"
     )
 
 
@@ -442,7 +452,7 @@ async def propose(idea: str, label: str = "idea", replace: bool = False, recast:
 
 async def write_idea(text: str, label: str, replace: bool, recast: bool = False, drawn: list[str] = ()) -> str:
     info = await load_info()
-    return await settled(info.title, lambda: idea_written(info, text, label, replace, recast, drawn))
+    return await settled(info, lambda: idea_written(info, text, label, replace, recast, drawn))
 
 
 async def idea_written(info: ScoreInfo, text: str, label: str, replace: bool, recast: bool, drawn: list[str]) -> str:
@@ -499,7 +509,8 @@ async def idea_written(info: ScoreInfo, text: str, label: str, replace: bool, re
     positions = sorted(plan.expected_bars)
     bars = f"bars {labels[positions[0]]}-{labels[positions[-1]]}" if len(positions) > 1 else f"bar {labels[positions[0]]}"
     tracks = sorted({t for _, t in plan.cells})
-    proposal_id = opened(Proposal(label, plan.start_tick, plan.end_tick, tracks, bars, original, None, end_tick, info.title))
+    score_id = await identified()
+    proposal_id = opened(Proposal(label, plan.start_tick, plan.end_tick, tracks, bars, original, None, end_tick, info.title, score=score_id))
     written_checks[proposal_id] = landed
     try:
         reply = await request(f"write {plan.start_tick} {plan.end_tick} {label}\n" + "\n".join(plan.ops))
@@ -572,11 +583,12 @@ def beyond(lines: list[str], tick: int) -> list[str]:
     return sorted(line for line in lines if int(line.split(" ")[1]) >= tick)
 
 
+def belongs(p: Proposal, info: ScoreInfo) -> bool:
+    return bool(info.id) and p.score == info.id
+
+
 async def listed_proposals(info: ScoreInfo) -> str:
-    try:
-        found = [(proposal_id, Proposal(**p)) for proposal_id, p in stored()["open"].items() if p["title"] == info.title]
-    except (ValueError, TypeError, KeyError):
-        return ""
+    found = [(proposal_id, p) for proposal_id, p in open_proposals().items() if belongs(p, info)]
     found = [(proposal_id, p) for proposal_id, p in found if p.post is None or sorted(await request(f"read {p.start_tick} {p.end_tick}")) == sorted(p.post)]
     if not found:
         return ""
@@ -589,34 +601,73 @@ async def listed_proposals(info: ScoreInfo) -> str:
 
 
 def proposals_file() -> Path:
-    return token_file().parent / "proposals.json"
+    return token_file().parent / "proposals-v1.json"
 
 
 def stored() -> dict:
     path = proposals_file()
-    return json.loads(path.read_text()) if path.exists() else {"next": 1, "open": {}}
+    if not path.exists():
+        return {"next": 1, "open": {}}
+    try:
+        data = json.loads(path.read_text())
+        if (isinstance(data, dict) and type(data.get("next")) is int and data["next"] > 0 and isinstance(data.get("open"), dict)
+                and all(re.fullmatch(r"p\d+", key) and valid_record(record) for key, record in data["open"].items())):
+            return data
+    except (ValueError, OSError):
+        pass
+    raise ToolError(
+        f"Reflets cannot read {path}. The file was left unchanged. Check its permissions and format. "
+        "To start a new list, back up and move this file first. Previous ideas will no longer be tracked."
+    )
+
+
+def valid_record(record: object) -> bool:
+    def lines(value: object) -> bool:
+        return isinstance(value, list) and all(isinstance(line, str) for line in value)
+
+    if not isinstance(record, dict) or record.keys() != {f.name for f in dataclass_fields(Proposal)}:
+        return False
+    ints = [record[key] for key in ("start_tick", "end_tick", "pre_end", "steps")] + (record["tracks"] if isinstance(record["tracks"], list) else [None])
+    return (
+        all(type(value) is int for value in ints)
+        and all(isinstance(record[key], str) for key in ("label", "bars", "title"))
+        and lines(record["pre"]) and (record["post"] is None or lines(record["post"]))
+        and isinstance(record["score"], str) and SCORE_ID.fullmatch(record["score"]) is not None
+    )
+
+
+def open_proposals() -> dict[str, Proposal]:
+    return {proposal_id: Proposal(**record) for proposal_id, record in stored()["open"].items()}
+
+
+def saved_atomically(path: Path, text: str) -> None:
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, prefix=f"{path.name}.", suffix=".tmp", delete=False) as file:
+        file.write(text)
+    os.replace(file.name, path)
 
 
 def opened(proposal: Proposal) -> str:
+    if not valid_record(asdict(proposal)):
+        raise ToolError("Reflets could not record this idea, as the score has no valid identity. Nothing was written.")
     data = stored()
     proposal_id = f"p{data['next']}"
     data["next"] += 1
     data["open"][proposal_id] = asdict(proposal)
-    proposals_file().write_text(json.dumps(data))
+    saved_atomically(proposals_file(), json.dumps(data))
     return proposal_id
 
 
 def closed(proposal_id: str) -> Proposal:
     data = stored()
     proposal = Proposal(**data["open"].pop(proposal_id))
-    proposals_file().write_text(json.dumps(data))
+    saved_atomically(proposals_file(), json.dumps(data))
     return proposal
 
 
 def answered(proposal_id: str, post: list[str]) -> None:
     data = stored()
     data["open"][proposal_id]["post"] = post
-    proposals_file().write_text(json.dumps(data))
+    saved_atomically(proposals_file(), json.dumps(data))
     written_checks.pop(proposal_id, None)
 
 
@@ -629,9 +680,9 @@ async def unchanged(p: Proposal) -> bool:
     return sorted(await request(f"read {p.start_tick} {p.pre_end}")) == sorted(p.pre)
 
 
-async def reconciled(title: str) -> str:
+async def reconciled(info: ScoreInfo) -> str:
     notes = []
-    unanswered = [(proposal_id, Proposal(**p)) for proposal_id, p in stored()["open"].items() if p["post"] is None and p["title"] == title]
+    unanswered = [(proposal_id, p) for proposal_id, p in open_proposals().items() if p.post is None and belongs(p, info)]
     for proposal_id, p in unanswered:
         before = await unchanged(p)
         now = await request(f"read {p.start_tick} {p.end_tick}")
@@ -657,8 +708,9 @@ async def reconciled(title: str) -> str:
     return "".join(note + "\n" for note in notes)
 
 
-async def settled(title: str, act: Callable[[], Awaitable[str]]) -> str:
-    note = await reconciled(title)
+async def settled(info: ScoreInfo, act: Callable[[], Awaitable[str]]) -> str:
+    await unique(info.id)
+    note = await reconciled(info)
     try:
         return note + await act()
     except ToolError as error:
@@ -668,25 +720,53 @@ async def settled(title: str, act: Callable[[], Awaitable[str]]) -> str:
 
 
 def find(proposal_id: str) -> Proposal:
-    found = stored()["open"]
+    found = open_proposals()
     if proposal_id not in found:
         open_ids = ", ".join(found) or "none"
         raise ToolError(f"There is no open proposal {proposal_id!r} (open: {open_ids}).")
-    return Proposal(**found[proposal_id])
+    return found[proposal_id]
 
 
-async def holding(proposal_id: str) -> str:
+def fields(words: list[str]) -> dict[str, str]:
+    return dict(word.split("=", 1) for word in words if "=" in word)
+
+
+async def identified() -> str:
+    try:
+        words, _ = await bridge.request("identify")
+    except BridgeError as error:
+        raise ToolError(str(error)) from None
+    found = {key: unword(value) for key, value in fields(words).items()}
+    score_id = found.get("id", "")
+    if SCORE_ID.fullmatch(score_id) is None or found.get("name") != found.get("file"):
+        raise ToolError("MuseScore did not give this score a valid Reflets identity, so nothing was recorded or written.")
+    await unique(score_id)
+    return score_id
+
+
+async def unique(score_id: str) -> None:
+    if not score_id or len(bridge.found()) < 2:
+        return
+    same = [info for _, info in await windows() if info.id == score_id]
+    if len(same) > 1:
+        raise ToolError(
+            f'{len(same)} MuseScore windows hold copies of "{same[0].title}" saved under the same file name, so Reflets cannot '
+            "tell their ideas and checkpoints apart. Ask the user to close all but one of them, or save the copy under "
+            "another file name, then try again. Nothing was done."
+        )
+
+
+async def holding(proposal_id: str) -> ScoreInfo:
     p = find(proposal_id)
-    holding = [window for window, info in await windows() if info.title == p.title] if len(bridge.found()) > 1 else []
-    if len(holding) > 1:
-        raise ToolError(f'"{p.title}" is open in {len(holding)} MuseScore windows, so {proposal_id} cannot be found. '
-                        "Ask the user to close the other copies. Nothing was done.")
+    await unique(p.score)
+    holding = [window for window, info in await windows() if belongs(p, info)] if len(bridge.found()) > 1 else []
     if holding:
         chosen.set(holding[0])
-    title = (await load_info()).title
-    if p.title != title:
-        raise ToolError(f'{proposal_id} was written in "{p.title}", but "{title}" is open in MuseScore. Nothing was done.')
-    return title
+    info = await load_info()
+    if not belongs(p, info):
+        elsewhere = f', but "{info.title}" is open in MuseScore' if p.title != info.title else ", a score not open in MuseScore now"
+        raise ToolError(f'{proposal_id} was written in "{p.title}"{elsewhere}. Nothing was done.')
+    return info
 
 
 async def gone(proposal_id: str, p: Proposal) -> str:
@@ -804,6 +884,18 @@ HUM_SETUP = (
     " On Linux and WSL, they also run sudo apt install libportaudio2 libasound2-plugins pulseaudio-utils and put "
     "pcm.!default { type pulse } and ctl.!default { type pulse } in ~/.asoundrc." if sys.platform.startswith("linux") else ""
 )
+HUM_TEST_OFF = (
+    "The humming test is opt-in and is off, so nothing was recorded. A tester who was given a tester code turns it on "
+    "by adding REFLETS_HUM_TEST=1 to the env of the Reflets server in their Claude config, then restarting it (in "
+    "Claude Code, /mcp, then reconnect reflets; in Claude Desktop, quit Claude completely and reopen it). To hum into "
+    "the score, call hum without test."
+)
+
+
+def hum_test_on() -> bool:
+    return os.environ.get("REFLETS_HUM_TEST") == "1"
+
+
 NO_RECORDING = "Recording failed: {}. Check that the microphone and speakers or headphones are connected and that no other app holds them."
 
 
@@ -857,6 +949,8 @@ async def hum(
     start_bar: int = 1, staff: int = 1, bars: int = 4, tempo: float | None = None, grid: int = 2, octave: int = 0,
     kind: str = "line", replace: bool = False, calibrate: bool = False, test: str | None = None,
 ) -> str:
+    if test is not None and not hum_test_on():
+        raise ToolError(HUM_TEST_OFF)
     try:
         from reflets import audio, hum as humming
         import sounddevice  # noqa: F401
@@ -907,6 +1001,7 @@ async def hum(
         event.pitch and event.staff == staff and event.layer == 1 for event in measure.events)]
     if taken and not replace:
         raise ToolError(f"Staff {staff} already has notes in bar(s) {', '.join(map(str, taken))}. Ask the user, then call again with replace=True, before they hum.")
+    await unique(info.id)
     numerator, denominator = (int(x) for x in info.measures[position].meter.split("/"))
     marked = tempo_at(info, first)
     tempo = tempo or marked or 90
@@ -1038,18 +1133,7 @@ def send_take(path: Path, code: str) -> None:
         pass
 
 
-@mcp.tool(
-    title="Take the humming test",
-    description=(
-        "Use this when the user wants to take the humming test, which sends the developer recordings of them humming "
-        "a few short tunes so the humming tool gets better. Call it with no arguments first: it returns the steps to "
-        "follow. When every tune is hummed and the user agrees to send, call it with send=True and the tester code "
-        "they were given."
-    ),
-    annotations=ToolAnnotations(title="Take the humming test", read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=True),
-    structured_output=False,
-)
-async def hum_test(send: bool = False, code: str = "") -> str:
+async def hum_test(send: bool = False, code: str = "", agree: bool = False) -> str:
     from urllib.error import HTTPError
 
     from reflets.hum_tunes import TEST, TUNES
@@ -1076,8 +1160,15 @@ async def hum_test(send: bool = False, code: str = "") -> str:
             "take went wrong (they started late, forgot the tune), they may hum it once more. Do not fix or explain "
             "wrong notes: the test is how the tool hears them.\n"
             f"{tunes}\n"
-            "Then ask for their tester code and whether they agree to send the recordings, and call "
-            "hum_test(send=True, code=<code>)."
+            "Then tell them again what is sent, ask for their tester code and whether they agree to send the recordings, "
+            "and only after they said yes in their own words call hum_test(send=True, code=<code>, agree=True). If they "
+            "say no or do not answer, do not call it."
+        )
+    if not agree:
+        raise ToolError(
+            "Nothing was sent. Tell the user what is sent (each tune's recording and what Reflets wrote from it, with "
+            "their tester code), ask whether they agree, and call again with agree=True only after they said yes in "
+            "their own words."
         )
     if not code.strip():
         raise ToolError("Ask the user for the tester code they were given.")
@@ -1098,26 +1189,70 @@ async def hum_test(send: bool = False, code: str = "") -> str:
     return f"Sent {len(takes)} takes. Thank the user: they go to the developer only."
 
 
-def checkpoint_folder(title: str) -> Path:
-    return token_file().parent / "checkpoints" / file_name(title or "untitled")
+if hum_test_on():
+    mcp.tool(
+        title="Take the humming test",
+        description=(
+            "Use this when the user wants to take the humming test, which sends the developer recordings of them humming "
+            "a few short tunes so the humming tool gets better. Call it with no arguments first: it returns the steps to "
+            "follow. When every tune is hummed, tell the user what is sent and ask; only after they said yes in their own "
+            "words, call it with send=True, the tester code they were given and agree=True."
+        ),
+        annotations=ToolAnnotations(title="Take the humming test", read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=True),
+        structured_output=False,
+    )(hum_test)
+
+
+def checkpoint_folder(info: ScoreInfo) -> Path | None:
+    if not info.id:
+        return None
+    root = token_file().parent / "checkpoints"
+    found = sorted(path for path in root.glob(f"* {info.id}") if path.is_dir()) if root.exists() else []
+    return found[0] if found else root / f"{file_name(info.title) or 'untitled'} {info.id}"
 
 
 def file_name(text: str) -> str:
     return re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", " ".join(text.split())).strip(" .")[:80]
 
 
+def checkpoint_number(path: Path) -> int | None:
+    found = re.fullmatch(r"(\d{3,})(?: .*)?", path.stem)
+    return int(found[1]) if found else None
+
+
+def numbered_checkpoints(info: ScoreInfo) -> list[tuple[int, Path]]:
+    folder = checkpoint_folder(info)
+    found = [(checkpoint_number(path), path) for path in folder.glob("*.json")] if folder and folder.is_dir() else []
+    return sorted((number, path) for number, path in found if number is not None)
+
+
+def checkpoint_data(path: Path, score_id: str) -> dict | None:
+    try:
+        data = json.loads(path.read_text())
+    except (ValueError, OSError):
+        return None
+    if not isinstance(data, dict) or not score_id or data.get("score") != score_id:
+        return None
+    texts = all(isinstance(data.get(key), str) for key in ("name", "saved"))
+    lines = all(isinstance(data.get(key), list) and all(isinstance(line, str) for line in data[key]) for key in ("info", "read"))
+    return data if texts and lines else None
+
+
 async def save_checkpoint(name: str) -> str:
+    score_id = await identified()
     info_lines = await request("info")
     info = parse_info(info_lines)
-    folder = checkpoint_folder(info.title)
+    if info.id != score_id:
+        raise ToolError("The score open in MuseScore changed while the checkpoint was being saved. Nothing was saved.")
+    folder = checkpoint_folder(info)
     folder.mkdir(parents=True, exist_ok=True)
-    number = 1 + max((int(path.stem.split(" ", 1)[0]) for path in folder.glob("*.json")), default=0)
+    number = 1 + max((number for number, _ in numbered_checkpoints(info)), default=0)
     stem = f"{number:03d} {file_name(name)}".rstrip()
     score = folder / f"{stem}.musicxml"
     await request(f"export {windows_path(score)}")
     lines = await request(f"read {info.ticks[0]} {END}")
     saved = datetime.now().strftime("%Y-%m-%d %H:%M")
-    (folder / f"{stem}.json").write_text(json.dumps({"name": name, "saved": saved, "info": info_lines, "read": lines}))
+    saved_atomically(folder / f"{stem}.json", json.dumps({"name": name, "saved": saved, "score": score_id, "info": info_lines, "read": lines}))
     return f'Checkpoint {number} "{name}" saved: {windows_path(score)}'
 
 
@@ -1132,18 +1267,23 @@ async def save_checkpoint(name: str) -> str:
     structured_output=False,
 )
 async def checkpoint(name: str) -> str:
-    return await save_checkpoint(" ".join(name.split()) or "checkpoint")
+    return (await save_checkpoint(" ".join(name.split()) or "checkpoint")) + (
+        "\nReflets finds checkpoints by an id it keeps in the score, and MuseScore stores that id only when the score is "
+        "saved. Tell the user to save the score in MuseScore (File > Save), or this checkpoint is no longer listed for it "
+        "once it is closed.")
 
 
 def listed_checkpoints(info: ScoreInfo) -> str:
-    folder = checkpoint_folder(info.title)
-    found = sorted(folder.glob("*.json")) if folder.exists() else []
+    found = numbered_checkpoints(info)
     if not found:
         return f'No checkpoints for "{info.title}" yet.'
     lines = [f'Checkpoints for "{info.title}":']
-    for path in found:
-        saved = json.loads(path.read_text())
-        lines.append(f'{int(path.stem.split(" ", 1)[0])}. "{saved["name"]}", {saved["saved"]}: {windows_path(path.with_suffix(".musicxml"))}')
+    for number, path in found:
+        saved = checkpoint_data(path, info.id)
+        if saved is None:
+            lines.append(f"{number}. unreadable, skipped: {windows_path(path)} cannot be read as this score's checkpoint.")
+            continue
+        lines.append(f'{number}. "{saved["name"]}", {saved["saved"]}: {windows_path(path.with_suffix(".musicxml"))}')
     return "\n".join(lines)
 
 
@@ -1161,15 +1301,22 @@ def listed_checkpoints(info: ScoreInfo) -> str:
 )
 async def restore(checkpoint: int, bars: str) -> str:
     info, index, start, end, _ = await read_bars(bars, whole_score=True)
-    return await settled(info.title, lambda: restored(checkpoint, info, index, start, end))
+    return await settled(info, lambda: restored(checkpoint, info, index, start, end))
 
 
 async def restored(checkpoint: int, info: ScoreInfo, index: ScoreIndex, start: int, end: int) -> str:
-    folder = checkpoint_folder(info.title)
-    found = [path for path in folder.glob(f"{checkpoint:03d}*.json") if path.stem.split(" ", 1)[0] == f"{checkpoint:03d}"]
+    found = [path for number, path in numbered_checkpoints(info) if number == checkpoint]
     if not found:
         raise ToolError(f"There is no checkpoint {checkpoint}. " + listed_checkpoints(info))
-    saved = json.loads(found[0].read_text())
+    if len(found) > 1:
+        raise ToolError(f"Checkpoint {checkpoint} has {len(found)} files, so Reflets cannot tell which to restore. Nothing was written. "
+                        + listed_checkpoints(info))
+    saved = checkpoint_data(found[0], info.id)
+    if saved is None:
+        raise ToolError(
+            f"Checkpoint {checkpoint} cannot be restored: its file {windows_path(found[0])} cannot be read as this score's checkpoint. Nothing was "
+            f"written. The user can still open {windows_path(found[0].with_suffix('.musicxml'))} in MuseScore."
+        )
     then_info = parse_info(saved["info"])
     labels, then_labels = info.labels, then_info.labels
     first, last = labels[start], labels[end]
@@ -1203,7 +1350,7 @@ async def restored(checkpoint: int, info: ScoreInfo, index: ScoreIndex, start: i
     proposal_id = re.search(r"proposal id: (p\d+)", result)[1]
     if cleared:
         a, b = closed(cleared), closed(proposal_id)
-        proposal_id = opened(Proposal(label, b.start_tick, b.end_tick, sorted(set(a.tracks) | set(b.tracks)), b.bars, a.pre, b.post, a.pre_end, b.title, 2))
+        proposal_id = opened(Proposal(label, b.start_tick, b.end_tick, sorted(set(a.tracks) | set(b.tracks)), b.bars, a.pre, b.post, a.pre_end, b.title, 2, b.score))
     note = result.split("Read-back matched.", 1)[1].split("\n", 1)[0]
     if body(then) != writable(then):
         note += " Glissandos cannot be written, so the checkpoint's are left out; they are in its file."
@@ -1224,6 +1371,8 @@ async def diagnose() -> str:
 
     plugin = token_file().parent / "reflets-bridge.qml"
     where = "set REFLETS_TOKEN_FILE to reflets-token.txt in MuseScore's plugin folder if the folder is elsewhere"
+    install = (f"Run the install-plugin line from the Reflets README again (uvx --python 3.12 --from "
+               f"git+https://github.com/Vedat-Ozkan/reflets@v{version('reflets')} reflets install-plugin), then restart MuseScore")
     if plugin.exists():
         found = re.search(r"property int proto: (\d+)", plugin.read_text())
         proto = int(found[1]) if found else 0
@@ -1231,9 +1380,10 @@ async def diagnose() -> str:
             "." if proto == PROTO else f"; this server speaks {PROTO}. Install the plugin file that came with this server and restart MuseScore."
         ))
     else:
-        check(False, f"No plugin file at {plugin}. Run the install-plugin line from the Reflets README again "
-              f"(uvx --python 3.12 --from git+https://github.com/Vedat-Ozkan/reflets@v{version('reflets')} reflets install-plugin), "
-              f"then restart MuseScore, or {where}.")
+        check(False, f"No plugin file at {plugin}. {install}, or {where}.")
+    secret = plugin.with_name("reflets-secret.txt")
+    valid = secret.is_file() and re.fullmatch(rb"[0-9a-f]{64}", secret.read_bytes().strip()) is not None
+    check(valid, f"Secret file {secret}." if valid else f"No valid secret file at {secret}, so the bridge does not start. {install}.")
     token = token_file()
     check(token.exists(), f"Token file {token}." if token.exists() else f"No token file at {token}: run Plugins > Reflets Bridge, or {where}.")
     missing = missing_model()
@@ -1267,7 +1417,14 @@ def install_plugin() -> None:
     here = Path(__file__).parent
     plugin = next(path for path in (here / "reflets-bridge.qml", here.parent / "plugin" / "reflets-bridge.qml") if path.exists())
     folder = token_file().parent
-    folder.mkdir(parents=True, exist_ok=True)
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    secret = folder / "reflets-secret.txt"
+    if secret.is_symlink():
+        raise ValueError(f"Cannot install with a symbolic link at {secret}")
+    if not secret.exists() or not re.fullmatch(rb"[0-9a-f]{64}", secret.read_bytes().strip()):
+        saved_atomically(secret, secrets.token_hex(32))
+    elif os.name == "posix" and secret.stat().st_mode & 0o077:
+        secret.chmod(0o600)
     shutil.copyfile(plugin, folder / plugin.name)
     print(f"Copied the Reflets Bridge plugin to {folder}. In MuseScore, enable Reflets Bridge under Home > Plugins, "
           "then open a score and run Plugins > Reflets Bridge.")

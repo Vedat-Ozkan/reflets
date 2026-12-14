@@ -1,0 +1,51 @@
+name: Bug report
+description: Something in Reflets did not work
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not attach private or unpublished scores, or recordings of yourself. Issues are public.
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      description: For example Windows 11, or Windows 11 with the server in WSL2.
+    validations:
+      required: true
+  - type: input
+    id: musescore
+    attributes:
+      label: MuseScore version
+      description: Help > About.
+    validations:
+      required: true
+  - type: input
+    id: host
+    attributes:
+      label: AI host
+      description: For example Claude Desktop, Claude Code or Codex, with its version.
+    validations:
+      required: true
+  - type: input
+    id: reflets
+    attributes:
+      label: Reflets version
+      description: The version in your install line, for example v0.6.0b1.
+    validations:
+      required: true
+  - type: textarea
+    id: score-info
+    attributes:
+      label: score_info output
+      description: Ask the assistant for "score info" and paste the whole text. Remove your user name from file paths, and any titles you want to keep private.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps
+      description: What you asked for, what you expected, and what happened.
+    validations:
+      required: true

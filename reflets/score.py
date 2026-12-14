@@ -7,6 +7,7 @@ from fractions import Fraction
 
 from engine.score import Event, Measure, ScoreIndex, beat_length
 
+SCORE_ID = re.compile(r"[0-9a-f]{24}")
 FIFTHS = "FCGDAEB"
 SEMITONES = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
 SYSTEM_MARKS = {"Tempo", "RehearsalMark", "SystemText"}
@@ -78,6 +79,7 @@ class ScoreInfo:
     details: dict[str, tuple[list[str], list[str]]] = field(default_factory=dict)
     tuplets: dict[tuple[int, int, int], list[tuple[Fraction, Fraction, str]]] = field(default_factory=dict)
     lyrics: dict[tuple[int, int, int], dict[Fraction, dict[int, tuple[str, bool] | None]]] = field(default_factory=dict)
+    id: str = ""
 
     @property
     def numbers(self) -> list[int]:
@@ -158,6 +160,7 @@ def appended(info: ScoreInfo, count: int, division: int, closing: int | None) ->
 
 def parse_info(lines: list[str]) -> ScoreInfo:
     title, composer, parts, instrument_ids, measures, ticks, keys, lengths, bars = "", "", [], [], [], [], {}, [], []
+    score_id = ""
     voltas: list[tuple[int, int, list[int]]] = []
     staff_part: dict[int, int] = {}
     for line in lines:
@@ -165,6 +168,8 @@ def parse_info(lines: list[str]) -> ScoreInfo:
         words = rest.split(" ")
         if kind == "T":
             title = unescape(rest)
+        elif kind == "I":
+            score_id = words[0] if len(words) == 3 and SCORE_ID.fullmatch(words[0]) and words[1] == words[2] else ""
         elif kind == "X" and words[0] == "composer":
             composer = unescape(" ".join(words[1:]))
         elif kind == "P":
@@ -215,7 +220,7 @@ def parse_info(lines: list[str]) -> ScoreInfo:
         for position, tick in enumerate(ticks):
             if start <= tick < end:
                 bars[position].volta_endings = endings
-    return ScoreInfo(title, parts, measures, ticks, keys.get(0, "0"), keys, lengths, composer, instrument_ids, bars)
+    return ScoreInfo(title, parts, measures, ticks, keys.get(0, "0"), keys, lengths, composer, instrument_ids, bars, id=score_id)
 
 
 def build_index(info: ScoreInfo, lines: list[str], division: int) -> ScoreIndex:

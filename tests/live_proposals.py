@@ -24,8 +24,9 @@ def fresh(call: str) -> str:
 
 
 async def main() -> None:
+    await server.identified()
     info = await server.load_info()
-    folder = server.checkpoint_folder(info.title)
+    folder = server.checkpoint_folder(info)
     saved = set(folder.glob("*"))
     bar, length = info.measures[1].number, int(info.lengths[1] * 4)
     start = await server.read_score(str(bar))
@@ -42,7 +43,7 @@ async def main() -> None:
     check("ids are not reused", int(written[1:]) > 1 and re.search(r"proposal id: (p\d+)", await server.propose(idea[1:-1].replace("\\n", "\n"), "on disk"))[1] != written)
     data = json.loads(server.proposals_file().read_text())
     latest = max(data["open"], key=lambda key: int(key[1:]))
-    data["open"][latest]["title"] = "Another score"
+    data["open"][latest]["title"], data["open"][latest]["score"] = "Another score", "0" * 24
     server.proposals_file().write_text(json.dumps(data))
     try:
         await server.discard(latest)
@@ -50,7 +51,7 @@ async def main() -> None:
     except ToolError as refused:
         error = str(refused)
     check("a proposal written in another score is refused", '"Another score"' in error and "Nothing was done" in error, error)
-    data["open"][latest]["title"] = info.title
+    data["open"][latest]["title"], data["open"][latest]["score"] = info.title, info.id
     server.proposals_file().write_text(json.dumps(data))
     await server.discard(latest)
     check("the bar is as before", await server.read_score(str(bar)) == start)

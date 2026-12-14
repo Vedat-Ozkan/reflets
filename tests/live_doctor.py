@@ -44,6 +44,7 @@ async def main() -> None:
         os.environ["REFLETS_TOKEN_FILE"] = f"{folder}/reflets-token.txt"
         report = await server.diagnose()
     check("a plugin file of another protocol is named", f"protocol 20; this server speaks {server.PROTO}" in report, report)
+    check("a missing secret is named", "No valid secret file at" in report and "install-plugin" in report, report)
     if token:
         os.environ["REFLETS_TOKEN_FILE"] = token
     else:
